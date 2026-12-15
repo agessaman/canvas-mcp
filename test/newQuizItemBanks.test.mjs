@@ -210,6 +210,43 @@ async function withMockHosts(body, { overrides = {} } = {}) {
         return send(204, {});
       }
 
+      // --- per-question grading: quiz-lti hands out the grade token, quiz-api holds the results ---
+      if (url.pathname === '/api/assignments/945/participants') {
+        return send(200, [
+          { id: 1, canvas_user_id: 5555, participant_sessions: [] },
+          { id: 2, canvas_user_id: 6199, participant_sessions: [
+            // Out of order on purpose, plus an attempt still in progress.
+            { id: '502', created_at: '2026-12-03T00:00:00Z', submitted_at: null },
+            { id: '501', created_at: '2026-12-02T00:00:00Z', submitted_at: '2026-12-02T00:10:00Z' },
+            { id: '500', created_at: '2026-12-01T00:00:00Z', submitted_at: '2026-12-01T00:10:00Z' },
+          ] },
+        ]);
+      }
+      if (/^\/api\/participant_sessions\/50[01]\/grade$/.test(url.pathname)) {
+        const sessionId = url.pathname.split('/')[3] === '501' ? 777 : 776;
+        return send(200, {
+          host: quizApi,
+          quiz_api_quiz_session_id: sessionId,
+          token: fakeJwt({ scope: 'quiz_session.grade', exp: Math.floor(Date.now() / 1000) + 86400 }),
+        });
+      }
+      if (url.pathname === '/api/quiz_sessions/777/results' && req.method === 'GET') {
+        return send(200, [
+          { id: '41', created_at: '2026-12-05T00:00:00Z', score: 2, points_possible: 4, fudge_points: 1, status: 'graded', grading_method: 'manual_grading' },
+          { id: '40', created_at: '2026-12-02T00:10:00Z', score: 1, points_possible: 4, fudge_points: null, status: 'graded', grading_method: 'autograde' },
+        ]);
+      }
+      if (url.pathname === '/api/quiz_sessions/777/results/41/session_item_results') {
+        return send(200, [
+          { item_id: '902', position: 2, score: 0, points_possible: 2, grading_method: 'manual_grading', feedback: { item_feedback: {}, grader_feedback: { content: '<p>Old note</p>' } }, scored_data: { correct: false, value: '<p>An essay answer.</p>' } },
+          { item_id: '901', position: 1, score: 1, points_possible: 1, grading_method: 'autograde', feedback: { item_feedback: {} }, scored_data: { correct: true, value: { user_response: 'abc' } } },
+        ]);
+      }
+      if (url.pathname === '/api/quiz_sessions/777/results' && req.method === 'POST') {
+        const total = (record.body?.results ?? []).reduce((sum, r) => sum + (r.score ?? 0), 0) + (record.body?.fudge_points ?? 0);
+        return send(201, { id: '42', score: total, points_possible: 4, status: 'graded', grading_method: 'manual_grading' });
+      }
+
       return send(404, { error: `mock has no route for ${req.method} ${url.pathname}` });
     });
   });
@@ -526,4 +563,83 @@ itemBankTest('updating a stimulus resends the fields it is not changing', async 
   assert.equal(patch.body.stimulus.title, 'Source A (revised)');
   assert.equal(patch.body.stimulus.body, '<p>Passage.</p>');
   assert.equal(patch.body.stimulus.orientation, 'left');
+});
+
+itemBankTest('grade-new-quiz-questions resends every row with only the named ones changed', async ({ call, requests }) => {
+  const { text, isError } = await call('grade-new-quiz-questions', {
+    courseId: COURSE, assignmentId: QUIZ, userId: '6199',
+    questions: [{ position: 2, score: 1.5, comment: 'Good start.\nCite <one> source.' }],
+  });
+  assert.equal(isError, false, text);
+
+  // The latest SUBMITTED attempt (501, not the in-progress 502), via its own grade token.
+  assert.ok(requests.some(r => r.path === '/api/participant_sessions/501/grade' && r.auth === 'Bearer lti-access-token'));
+  const post = requests.find(r => r.method === 'POST' && r.path === '/api/quiz_sessions/777/results');
+  assert.ok(post, 'the results were never posted');
+  assert.equal(post.host, 'quiz-api.localhost');
+  assert.doesNotMatch(post.auth, /^Bearer /, 'quiz-api reads the raw JWT');
+
+  // Both rows go back, based on the newest result version, with fudge points kept.
+  assert.equal(post.body.fudge_points, 1);
+  const byItem = Object.fromEntries(post.body.results.map(r => [r.item_id, r]));
+  assert.equal(post.body.results.length, 2);
+  assert.equal(byItem['901'].score, 1, 'an unnamed question keeps its score');
+  assert.equal(byItem['902'].score, 1.5);
+  assert.equal(byItem['902'].feedback.grader_feedback.content, '<p>Good start.<br>Cite &lt;one&gt; source.</p>');
+  assert.deepEqual(byItem['902'].feedback.item_feedback, {}, 'the question\'s own feedback is left alone');
+
+  assert.match(text, /attempt 2 of 2/);
+  assert.match(text, /Q2: 0 → 1\.5\/2: comment set/);
+  assert.match(text, /2 → 3\.5 of 4/);
+});
+
+itemBankTest('an empty comment clears it instead of leaving the old one in place', async ({ call, requests }) => {
+  const { isError, text } = await call('grade-new-quiz-questions', {
+    courseId: COURSE, assignmentId: QUIZ, userId: '6199', questions: [{ itemId: '902', comment: '' }],
+  });
+  assert.equal(isError, false, text);
+  const post = requests.find(r => r.method === 'POST' && r.path === '/api/quiz_sessions/777/results');
+  const row = post.body.results.find(r => r.item_id === '902');
+  // quiz-api keeps the previous comment when the key is missing.
+  assert.deepEqual(row.feedback.grader_feedback, { content: '' });
+  assert.equal(row.score, 0);
+});
+
+itemBankTest('grade-new-quiz-questions checks every change before posting any', async ({ call, requests }) => {
+  const over = await call('grade-new-quiz-questions', {
+    courseId: COURSE, assignmentId: QUIZ, userId: '6199',
+    questions: [{ position: 1, score: 1 }, { position: 2, score: 3 }],
+  });
+  assert.equal(over.isError, true);
+  assert.match(over.text, /worth 2 point\(s\); 3 is more than that/);
+
+  const missing = await call('grade-new-quiz-questions', {
+    courseId: COURSE, assignmentId: QUIZ, userId: '6199', questions: [{ position: 7, score: 1 }],
+  });
+  assert.match(missing.text, /no question at position 7\. Its questions: 1 \(item 901\), 2 \(item 902\)/);
+
+  const noAttempt = await call('grade-new-quiz-questions', {
+    courseId: COURSE, assignmentId: QUIZ, userId: '6199', attempt: 3, questions: [{ position: 1, score: 1 }],
+  });
+  assert.match(noAttempt.text, /has 2 submitted attempt\(s\).*no attempt 3/);
+
+  const notStarted = await call('grade-new-quiz-questions', {
+    courseId: COURSE, assignmentId: QUIZ, userId: '5555', questions: [{ position: 1, score: 1 }],
+  });
+  assert.match(notStarted.text, /has not submitted/);
+
+  assert.ok(!requests.some(r => r.method === 'POST' && r.path.endsWith('/results')), 'nothing may be posted');
+});
+
+itemBankTest('get-new-quiz-submission-results reads the newest version question by question', async ({ call }) => {
+  const { text, isError } = await call('get-new-quiz-submission-results', { courseId: COURSE, assignmentId: QUIZ, userId: '6199' });
+  assert.equal(isError, false, text);
+  const out = JSON.parse(text);
+  assert.equal(out.attempt, 2);
+  assert.equal(out.score, 2);
+  assert.equal(out.fudge_points, 1);
+  assert.deepEqual(out.questions.map(q => q.position), [1, 2]);
+  assert.equal(out.questions[1].comment, 'Old note');
+  assert.equal(out.questions[1].response, 'An essay answer.');
+  assert.equal(out.questions[0].response, '"abc"');
 });

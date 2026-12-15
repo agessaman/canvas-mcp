@@ -74,7 +74,7 @@ test('the stdio server exposes its tools to a vendor-neutral MCP client', async 
   }
 });
 
-// Everything that reaches the private New Quizzes API: item banks, and stimuli.
+// Everything that reaches the private New Quizzes API: item banks, stimuli, and per-question grading.
 const ITEM_BANK_TOOLS = [
   'list-item-banks',
   'get-item-bank',
@@ -84,6 +84,8 @@ const ITEM_BANK_TOOLS = [
   'delete-item-bank-question',
   'create-new-quiz-stimulus',
   'update-new-quiz-stimulus',
+  'get-new-quiz-submission-results',
+  'grade-new-quiz-questions',
 ];
 
 test('the item bank tools are absent unless the operator opts in', async () => {

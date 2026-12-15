@@ -42,6 +42,7 @@ import { registerAssignmentExtensionTools } from './tools/assignmentExtensions.j
 import { registerPeerReviewTools } from './tools/peerReviews.js';
 import { NewQuizzesLtiClient } from './newQuizzesLti.js';
 import { registerNewQuizItemBankTools } from './tools/newQuizItemBanks.js';
+import { registerNewQuizGradingTools } from './tools/newQuizGrading.js';
 // Load environment variables
 dotenv.config();
 
@@ -174,6 +175,7 @@ registerPeerReviewTools(server, canvas);
 // never touches those hosts, and the tool list stays honest about what it can
 // actually do: a tool that is present but always errors is worse than absent.
 if (itemBanks) registerNewQuizItemBankTools(server, itemBanks);
+if (itemBanks) registerNewQuizGradingTools(server, canvas, itemBanks);
 
 // Start the server
 async function startServer() {

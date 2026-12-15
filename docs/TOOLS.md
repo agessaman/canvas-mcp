@@ -934,7 +934,7 @@ Per-student page views, participations, and on-time/late/missing breakdown from 
 
 ## New Quizzes
 
-New Quizzes use a separate API root (`/api/quiz/v1`) from Classic Quizzes. A New Quiz's ID **is** its assignment ID — pass it to `list-assignment-submissions` and `grade-submission` to grade essay responses.
+New Quizzes use a separate API root (`/api/quiz/v1`) from Classic Quizzes. A New Quiz's ID **is** its assignment ID — pass it to `list-assignment-submissions` and `grade-submission`. `grade-submission` only sets the total, and New Quizzes overwrites it at its next score passback; to grade individual questions use [grade-new-quiz-questions](#grade-new-quiz-questions) (opt-in).
 
 ### list-new-quizzes
 Lists New Quizzes in a course.
@@ -1086,6 +1086,34 @@ Changes a stimulus's title, content, instructions, layout or source. Fields left
   - `orientation`: `left` | `top`
 
 `update-new-quiz-item` also takes `stimulusQuizEntryId` (opt-in): a stimulus's item ID to attach the question to, or `null` to detach it.
+### get-new-quiz-submission-results
+*Opt-in: registered only with `CANVAS_ENABLE_ITEM_BANKS=true`, because it uses the private New Quizzes API.*
+
+Shows one student's attempt question by question, from the newest graded version of it (the one SpeedGrader shows).
+- Required parameters:
+  - `courseId`, `assignmentId`: string
+  - `userId`: string — the student's Canvas user ID
+- Optional parameters:
+  - `attempt`: number — counting submitted attempts from 1 (default: the latest)
+  - `includeResponses`: boolean (default: true)
+- Returns the attempt's total, points possible and fudge points, then per question: `position`, `item_id`, type and text (when the question is in the quiz rather than drawn from a bank), `score`, `points_possible`, `grading_method` (`autograde` or `manual_grading`), `correct`, the grader `comment`, and the student's `response`
+- Scores are in the quiz's own points; Canvas scales them when the assignment is worth a different amount
+
+### grade-new-quiz-questions
+*Opt-in, as above.*
+
+Grades individual questions on one attempt, as SpeedGrader does. New Quizzes recalculates the total and sends it to the Canvas gradebook itself, usually within seconds.
+- Required parameters:
+  - `courseId`, `assignmentId`: string
+  - `userId`: string — the student's Canvas user ID
+- Optional parameters (give `questions`, `fudgePoints`, or both):
+  - `attempt`: number — default: the latest submitted attempt
+  - `questions`: array of `{ position | itemId, score?, comment? }` — name each question by its position or its `item_id` from `get-new-quiz-submission-results`. `score` runs from 0 to the question's points possible. `comment` replaces the grader comment on that question (plain text is escaped and wrapped in a paragraph; HTML is sent as written); `""` removes it
+  - `fudgePoints`: number — replaces the attempt's fudge points. Use it for extra credit beyond a question's points
+- Every change is checked before anything is sent, so one bad position or an over-the-limit score sends nothing
+- Questions not named keep their scores and comments: the whole attempt is sent back as a new graded version, the way SpeedGrader saves
+- How it works: the ordinary assignment launch gets a quiz-lti token, the quiz's participant list maps the user to their attempts, and `GET /api/participant_sessions/:id/grade` returns the `quiz_session.grade` token quiz-api accepts for `POST /api/quiz_sessions/:id/results`. Verified live against a Test Student attempt, 2026-12-14
+
 ### get-new-quiz-report
 Generates a New Quiz report, polls the async job, then downloads and parses it. `item_analysis` gives per-question difficulty, discrimination and the class's spread across the answer choices; `student_analysis` gives each student's answer and score per question.
 - Required parameters:

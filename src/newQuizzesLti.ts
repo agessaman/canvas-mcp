@@ -66,6 +66,23 @@ interface QuizSession {
   quizId: string;        // the quiz's quiz-api id, not its Canvas assignment ID
 }
 
+interface GradingSession {
+  quizApiBase: string;
+  token: string;
+  quizSessionId: string; // quiz-api's id for this one attempt
+  attempt: number;       // 1-based, counting submitted attempts
+  attemptCount: number;
+}
+
+/** One attempt's quiz-api session, scoped for grading. Paths are relative to /api/quiz_sessions/:id. */
+export interface GradingHandle {
+  attempt: number;
+  attemptCount: number;
+  quizSessionId: string;
+  getAll<T>(subpath: string): Promise<T[]>;
+  post<T>(subpath: string, body: any): Promise<T>;
+}
+
 interface ToolHosts {
   toolId: string;
   quizLtiBase: string;
@@ -403,6 +420,102 @@ export class NewQuizzesLtiClient {
       body,
     );
     return data;
+  }
+
+  /**
+   * One student's attempt, with the quiz_session.grade token SpeedGrader uses.
+   *
+   * The token does not come from sdk_tokens (InvalidScope for every scope) or
+   * from the SpeedGrader launch itself. The Grade view asks quiz-lti for it at
+   * GET /api/participant_sessions/:id/grade, and the ordinary assignment launch
+   * is enough to make that call. A participant session is one attempt; the
+   * participant list maps Canvas user IDs to them.
+   *
+   * With it, quiz-api serves GET /api/quiz_sessions/:id/results (a version per
+   * regrade, oldest first), GET .../results/:resultId/session_item_results (one
+   * row per question), and POST /api/quiz_sessions/:id/results with
+   * { results: [every row], fudge_points }, which stores a new manual_grading
+   * version and passes the score back to the Canvas gradebook.
+   *
+   * Verified live 2026-12-14 on a Test Student attempt, assignment 371876.
+   */
+  async grading(courseId: string, assignmentId: string, userId: string, attempt?: number): Promise<GradingHandle> {
+    let session = await this.gradingSession(courseId, assignmentId, userId, attempt);
+    const sessionFor = async (force: boolean) => {
+      if (force) session = await this.gradingSession(courseId, assignmentId, userId, attempt);
+      return session;
+    };
+    const base = `/api/quiz_sessions/${session.quizSessionId}`;
+    return {
+      attempt: session.attempt,
+      attemptCount: session.attemptCount,
+      quizSessionId: session.quizSessionId,
+      getAll: async <T>(subpath: string) => {
+        // The Grade view pages through these. Follow rel="next" rather than
+        // guess a page size the service may not honor.
+        const out: T[] = [];
+        let path: string | undefined = `${base}${subpath}`;
+        for (let page = 0; path && page < 50; page++) {
+          const res: { data: T[]; headers: any } = await this.request<T[]>(sessionFor, 'get', path);
+          out.push(...(Array.isArray(res.data) ? res.data : []));
+          const next: string | undefined = /<([^>]+)>;\s*rel="next"/.exec(String(res.headers?.link ?? ''))?.[1];
+          const nextUrl: URL | undefined = next ? new URL(next, session.quizApiBase) : undefined;
+          path = nextUrl ? `${nextUrl.pathname}${nextUrl.search}` : undefined;
+        }
+        return out;
+      },
+      post: async <T>(subpath: string, body: any) =>
+        (await this.request<T>(sessionFor, 'post', `${base}${subpath}`, body)).data,
+    };
+  }
+
+  private async gradingSession(courseId: string, assignmentId: string, userId: string, attempt?: number): Promise<GradingSession> {
+    const { quizLtiBase, native } = await this.nativeLaunch(courseId, `/courses/${courseId}/assignments/${assignmentId}`);
+    const resourceId = native?.entry_path?.resourceId;
+    if (resourceId === undefined || resourceId === null) {
+      throw new Error(
+        `Assignment ${assignmentId} did not launch as a New Quiz. Check that it is a New Quiz in course ${courseId}; `
+        + `for a Classic quiz use update-quiz-submission-score.`
+      );
+    }
+    const headers = { Authorization: `Bearer ${native.access_token}`, Accept: 'application/json' };
+
+    const participants: any[] = (await axios.get(`${quizLtiBase}/api/assignments/${resourceId}/participants`, {
+      params: { no_pagination: true }, headers,
+    }).catch((e: any) => { throw this.normalise(e, 'listing the quiz\'s participants'); })).data;
+    const participant = (Array.isArray(participants) ? participants : [])
+      .find(p => String(p?.canvas_user_id) === String(userId));
+    if (!participant) {
+      throw new Error(`User ${userId} has not started New Quiz ${assignmentId}, so there is no attempt to grade.`);
+    }
+
+    // In-progress attempts have no submitted_at and nothing to grade yet.
+    const submitted = (participant.participant_sessions ?? [])
+      .filter((s: any) => s?.submitted_at)
+      .sort((a: any, b: any) => String(a.created_at).localeCompare(String(b.created_at)));
+    if (submitted.length === 0) {
+      throw new Error(`User ${userId} has not submitted New Quiz ${assignmentId} yet.`);
+    }
+    const index = attempt === undefined ? submitted.length - 1 : attempt - 1;
+    const chosen = submitted[index];
+    if (!chosen) {
+      throw new Error(
+        `User ${userId} has ${submitted.length} submitted attempt(s) on New Quiz ${assignmentId}; there is no attempt ${attempt}.`
+      );
+    }
+
+    const grade = (await axios.get(`${quizLtiBase}/api/participant_sessions/${chosen.id}/grade`, { headers })
+      .catch((e: any) => { throw this.normalise(e, 'exchanging the launch for a grading token'); })).data;
+    if (!grade?.token || !grade?.host || grade?.quiz_api_quiz_session_id == null) {
+      throw new Error('The New Quizzes launch returned no grading token; the private API may have changed.');
+    }
+    return {
+      quizApiBase: String(grade.host).replace(/\/$/, ''),
+      token: grade.token,
+      quizSessionId: String(grade.quiz_api_quiz_session_id),
+      attempt: index + 1,
+      attemptCount: submitted.length,
+    };
   }
 
   /**
